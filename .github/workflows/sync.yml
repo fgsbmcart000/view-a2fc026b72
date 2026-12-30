@@ -1,0 +1,66 @@
+name: Publish verified page
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 * * * *'
+
+permissions: {}
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+    steps:
+      - name: Verify release and prepare static site
+        id: sync
+        shell: bash
+        env:
+          ORIGIN: ${{ secrets.SITE_ORIGIN }}
+        run: |
+          set -euo pipefail
+          [[ "$ORIGIN" =~ ^https://[a-zA-Z0-9.-]+\.chatgpt\.site$ ]]
+          fetch() {
+            curl --proto '=https' -fsS --compressed --max-time 50 --retry 3 --retry-delay 3 "$1"
+          }
+          mirror="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          version="$(fetch "$ORIGIN/release.txt?check=$GITHUB_RUN_ID")"
+          [[ "$version" =~ ^[0-9a-f]{64}$ ]] || { echo "Missing or invalid release identifier"; exit 1; }
+          current="$(fetch "$mirror/release.txt?check=$GITHUB_RUN_ID" 2>/dev/null || true)"
+          if [[ "$current" == "$version" ]]; then
+            echo 'Already current.'
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p public
+          fetch "$ORIGIN/?build=$version" > public/index.html
+          echo "$version  public/index.html" | sha256sum -c -
+          grep -Fq '<meta name="robots" content="noindex, nofollow, noimageindex, nosnippet">' public/index.html
+          printf '%s\n' "$version" > public/release.txt
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+      - name: Prepare Pages artifact
+        if: steps.sync.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
+        with:
+          path: public
+          retention-days: 1
+  publish:
+    if: needs.check.outputs.changed == 'true'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+    steps:
+      - name: Deploy verified release
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+
